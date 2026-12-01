@@ -88,6 +88,7 @@ pub fn hide_mask(window: Window, notify_startup: bool) -> CommandsResult<()> {
 
     tauri::async_runtime::spawn(async move {
         let result = mask.hide().and_then(|_| {
+            log::debug!("遮罩已隐藏 (notify_startup: {notify_startup})");
             if notify_startup {
                 window.emit_to("main", "startup-finished", ())
             } else {

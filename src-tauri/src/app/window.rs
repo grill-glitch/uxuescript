@@ -85,41 +85,77 @@ fn place_webview(webview: &Webview, position: LogicalPosition<f64>, size: Logica
 /// Linux 下 wry 会把子 WebView 直接 `pack_start` 进窗口的 GtkBox，
 /// 每个子项都 `expand=true`，于是四个 WebView 全部铺满窗口互相覆盖。
 /// 这里把它们移入一个 GtkFixed，交给 `place_webview` 按逻辑坐标摆放。
+///
+/// 叠放顺序必须固定为 main < chaoxing < chaoxing-mask < mask：
+/// main 铺满整窗且透明，若它压在 chaoxing 之上，课程页收不到任何鼠标与键盘事件。
 #[cfg(target_os = "linux")]
 fn install_fixed_layout(window: &Window) {
-    let Some(anchor) = window.get_webview("main") else {
-        log::error!("未找到 main WebView，无法建立 Linux 布局容器");
-        return;
-    };
-    // `with_webview` 只是把任务排进事件循环，不能在主线程上同步等待，否则死锁。
-    if let Err(error) = anchor.with_webview(move |platform| {
-        use gtk::prelude::*;
+    const LABELS: [&str; 4] = ["main", "chaoxing", "chaoxing-mask", "mask"];
 
-        let view = platform.inner();
-        let Some(container) = view.parent() else {
-            log::error!("main WebView 没有父容器，无法建立布局容器");
-            return;
-        };
-        if container.is::<gtk::Fixed>() {
-            return;
+    // 1) 把 GtkBox 里的子 WebView 全部搬进一个 GtkFixed。
+    // `with_webview` 只是把任务排进事件循环，不能在主线程上同步等待，否则死锁。
+    if let Some(anchor) = window.get_webview("main") {
+        if let Err(error) = anchor.with_webview(|platform| {
+            use gtk::prelude::*;
+
+            let view = platform.inner();
+            let Some(container) = view.parent() else {
+                log::error!("WebView 没有父容器，无法建立布局容器");
+                return;
+            };
+            if container.is::<gtk::Fixed>() {
+                return;
+            }
+            let Ok(container) = container.downcast::<gtk::Box>() else {
+                log::error!("WebView 的父容器不是 GtkBox，无法建立布局容器");
+                return;
+            };
+            let fixed = gtk::Fixed::new();
+            fixed.set_hexpand(true);
+            fixed.set_vexpand(true);
+            for child in container.children() {
+                container.remove(&child);
+                fixed.put(&child, 0, 0);
+            }
+            container.pack_start(&fixed, true, true, 0);
+            fixed.show();
+            log::debug!("已搬入 {} 个 WebView", fixed.children().len());
+        }) {
+            log::error!("建立 Linux 布局容器失败: {error}");
         }
-        let Ok(container) = container.downcast::<gtk::Box>() else {
-            log::error!("main WebView 的父容器不是 GtkBox，无法建立布局容器");
-            return;
+    }
+
+    // 2) 依次重放实例，把叠放顺序固定为 main < chaoxing < chaoxing-mask < mask。
+    // main 铺满整窗且透明，若压在 chaoxing 之上，课程页收不到鼠标与键盘事件。
+    for label in LABELS {
+        let Some(webview) = window.get_webview(label) else {
+            log::error!("未找到 WebView [{label}]，无法固定叠放顺序");
+            continue;
         };
-        let children = container.children();
-        let fixed = gtk::Fixed::new();
-        fixed.set_hexpand(true);
-        fixed.set_vexpand(true);
-        for child in children {
-            container.remove(&child);
-            fixed.put(&child, 0, 0);
+        if let Err(error) = webview.with_webview(move |platform| {
+            use gtk::prelude::*;
+
+            let view = platform.inner();
+            let Some(parent) = view.parent() else {
+                log::error!("WebView [{label}] 没有父容器，无法固定叠放顺序");
+                return;
+            };
+            let Ok(fixed) = parent.downcast::<gtk::Fixed>() else {
+                log::error!("WebView [{label}] 的父容器不是 GtkFixed，无法固定叠放顺序");
+                return;
+            };
+            // GtkFixed 的叠放顺序来自子项链表顺序：摘下再放入即移到最上层。
+            fixed.remove(&view);
+            fixed.put(&view, 0, 0);
+            // 重新挂父容器会让 GTK 顺带映射子控件，抵消启动时的 hide()，
+            // 例如 chaoxing-mask 会透明地盖在课程页上吞掉所有输入。这里恢复初始可见性。
+            if label != "mask" {
+                view.hide();
+            }
+
+        }) {
+            log::error!("WebView [{label}] 叠放任务派发失败: {error}");
         }
-        container.pack_start(&fixed, true, true, 0);
-        fixed.show();
-        log::debug!("已为 {} 个 WebView 建立 GtkFixed 布局容器", fixed.children().len());
-    }) {
-        log::error!("建立 Linux 布局容器失败: {error}");
     }
 }
 
@@ -248,6 +284,15 @@ pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error:
         {
             startup_started.store(false, Ordering::Release);
             log::error!("启动开屏动画失败: {error}");
+        }
+
+        // tao 在 Linux 上用 `show_all()` 显示窗口，会把所有子控件一起映射出来，
+        // 于是启动时 hide() 过的课程区遮罩重新出现，并透明地盖在课程页上吞掉输入。
+        #[cfg(target_os = "linux")]
+        if let Some(overlay) = startup_window.get_webview("chaoxing-mask") {
+            if let Err(error) = overlay.hide() {
+                log::error!("隐藏课程区遮罩失败: {error}");
+            }
         }
     });
 
