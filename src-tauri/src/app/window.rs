@@ -56,6 +56,13 @@ pub async fn prepare_exit(window: &Window) {
     );
 }
 
+/// 窗口内的四个 WebView。顺序即 GtkFixed 中的叠放顺序，越靠后越在上层：
+/// main 铺满整窗且透明，必须位于 chaoxing 之下，否则课程页收不到任何鼠标与键盘事件。
+const WEBVIEW_LABELS: [&str; 4] = ["main", "chaoxing", "chaoxing-mask", "mask"];
+
+/// 开屏与全局确认遮罩——唯一在启动时保持可见的 WebView。
+const MASK_LABEL: &str = "mask";
+
 /// Linux 下 `Webview::set_position` / `set_size` 只做一次 `size_allocate`，
 /// 父级 GtkFixed 在窗口重新布局时会把这四个子 WebView 全部铺满窗口，
 /// 导致界面元素互相覆盖并留下未绘制的黑边。改为直接设置 GtkFixed 的子项位置与尺寸请求。
@@ -86,12 +93,14 @@ fn place_webview(webview: &Webview, position: LogicalPosition<f64>, size: Logica
 /// 每个子项都 `expand=true`，于是四个 WebView 全部铺满窗口互相覆盖。
 /// 这里把它们移入一个 GtkFixed，交给 `place_webview` 按逻辑坐标摆放。
 ///
-/// 叠放顺序必须固定为 main < chaoxing < chaoxing-mask < mask：
-/// main 铺满整窗且透明，若它压在 chaoxing 之上，课程页收不到任何鼠标与键盘事件。
+/// 叠放顺序由 `WEBVIEW_LABELS` 固定：main 铺满整窗且透明，若它压在 chaoxing 之上，
+/// 课程页收不到任何鼠标与键盘事件。
+///
+/// 已知取舍：GtkFixed 的首选尺寸是可见子项的包围盒，因此窗口的最小尺寸会等于最近一次
+/// 布局的窗口尺寸。应用始终全屏（`fullscreen(true)`，没有退出全屏的入口），该下限不影响
+/// 使用；若将来支持窗口模式，需要换成不向父级传播子项尺寸请求的容器。
 #[cfg(target_os = "linux")]
 fn install_fixed_layout(window: &Window) {
-    const LABELS: [&str; 4] = ["main", "chaoxing", "chaoxing-mask", "mask"];
-
     // 1) 把 GtkBox 里的子 WebView 全部搬进一个 GtkFixed。
     // `with_webview` 只是把任务排进事件循环，不能在主线程上同步等待，否则死锁。
     if let Some(anchor) = window.get_webview("main") {
@@ -127,7 +136,7 @@ fn install_fixed_layout(window: &Window) {
 
     // 2) 依次重放实例，把叠放顺序固定为 main < chaoxing < chaoxing-mask < mask。
     // main 铺满整窗且透明，若压在 chaoxing 之上，课程页收不到鼠标与键盘事件。
-    for label in LABELS {
+    for label in WEBVIEW_LABELS {
         let Some(webview) = window.get_webview(label) else {
             log::error!("未找到 WebView [{label}]，无法固定叠放顺序");
             continue;
@@ -149,31 +158,38 @@ fn install_fixed_layout(window: &Window) {
             fixed.put(&view, 0, 0);
             // 重新挂父容器会让 GTK 顺带映射子控件，抵消启动时的 hide()，
             // 例如 chaoxing-mask 会透明地盖在课程页上吞掉所有输入。这里恢复初始可见性。
-            if label != "mask" {
+            if label != MASK_LABEL {
                 view.hide();
             }
-
         }) {
             log::error!("WebView [{label}] 叠放任务派发失败: {error}");
         }
     }
 }
 
-fn resize(webview: &Webview, size: LogicalSize<f64>) -> Result<()> {
-    let (pos, size) = match webview.label() {
+/// 计算某个 WebView 在给定窗口尺寸下的位置与大小。
+fn webview_bounds(label: &str, size: LogicalSize<f64>) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    match label {
         "chaoxing" | "chaoxing-mask" => (
             LogicalPosition::new(size.width * 0.51, size.height * 0.46),
             LogicalSize::new(size.width * 0.48, size.height * 0.48),
         ),
         _ => (LogicalPosition::new(0.0, 0.0), size),
-    };
-    #[cfg(target_os = "linux")]
-    place_webview(webview, pos, size);
-    #[cfg(not(target_os = "linux"))]
-    {
-        webview.set_position(pos)?;
-        webview.set_size(size)?;
     }
+}
+
+/// Linux 的布局任务只是排进事件循环，成败在闭包内记录，这里没有可返回的结果。
+#[cfg(target_os = "linux")]
+fn resize(webview: &Webview, size: LogicalSize<f64>) {
+    let (position, size) = webview_bounds(webview.label(), size);
+    place_webview(webview, position, size);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resize(webview: &Webview, size: LogicalSize<f64>) -> Result<()> {
+    let (position, size) = webview_bounds(webview.label(), size);
+    webview.set_position(position)?;
+    webview.set_size(size)?;
     Ok(())
 }
 
@@ -181,6 +197,9 @@ fn resize_webviews(window: &Window, size: PhysicalSize<u32>) -> Result<()> {
     let size: LogicalSize<f64> = LogicalSize::from_physical(size, window.scale_factor()?);
     let webviews = window.webviews();
     for webview in webviews {
+        #[cfg(target_os = "linux")]
+        resize(&webview, size);
+        #[cfg(not(target_os = "linux"))]
         resize(&webview, size)?;
     }
     Ok(())
@@ -261,7 +280,7 @@ pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error:
     let mask = webview::init_on(&window, "mask")?;
     window
         .state::<webview::layer::Layers>()
-        .register(&window, &["main", "chaoxing", "chaoxing-mask", "mask"]);
+        .register(&window, &WEBVIEW_LABELS);
 
     #[cfg(target_os = "linux")]
     {

@@ -4926,7 +4926,6 @@ dependencies = [
  "toml 1.1.6+spec-1.1.0",
  "ttf-parser",
  "uxs_commands",
- "webkit2gtk",
  "windows",
  "winreg",
 ]
