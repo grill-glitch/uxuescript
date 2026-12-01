@@ -56,6 +56,73 @@ pub async fn prepare_exit(window: &Window) {
     );
 }
 
+/// Linux 下 `Webview::set_position` / `set_size` 只做一次 `size_allocate`，
+/// 父级 GtkFixed 在窗口重新布局时会把这四个子 WebView 全部铺满窗口，
+/// 导致界面元素互相覆盖并留下未绘制的黑边。改为直接设置 GtkFixed 的子项位置与尺寸请求。
+#[cfg(target_os = "linux")]
+fn place_webview(webview: &Webview, position: LogicalPosition<f64>, size: LogicalSize<f64>) {
+    let label = webview.label().to_owned();
+    let task_label = label.clone();
+    if let Err(error) = webview.with_webview(move |platform| {
+        use gtk::prelude::*;
+
+        let view = platform.inner();
+        let Some(parent) = view.parent() else {
+            log::error!("Webview [{task_label}] 没有父容器，无法调整布局");
+            return;
+        };
+        let Ok(fixed) = parent.downcast::<gtk::Fixed>() else {
+            log::error!("Webview [{task_label}] 的父容器不是 GtkFixed，无法调整布局");
+            return;
+        };
+        fixed.move_(&view, position.x.round() as i32, position.y.round() as i32);
+        view.set_size_request(size.width.round() as i32, size.height.round() as i32);
+    }) {
+        log::error!("Webview [{label}] 布局任务派发失败: {error}");
+    }
+}
+
+/// Linux 下 wry 会把子 WebView 直接 `pack_start` 进窗口的 GtkBox，
+/// 每个子项都 `expand=true`，于是四个 WebView 全部铺满窗口互相覆盖。
+/// 这里把它们移入一个 GtkFixed，交给 `place_webview` 按逻辑坐标摆放。
+#[cfg(target_os = "linux")]
+fn install_fixed_layout(window: &Window) {
+    let Some(anchor) = window.get_webview("main") else {
+        log::error!("未找到 main WebView，无法建立 Linux 布局容器");
+        return;
+    };
+    // `with_webview` 只是把任务排进事件循环，不能在主线程上同步等待，否则死锁。
+    if let Err(error) = anchor.with_webview(move |platform| {
+        use gtk::prelude::*;
+
+        let view = platform.inner();
+        let Some(container) = view.parent() else {
+            log::error!("main WebView 没有父容器，无法建立布局容器");
+            return;
+        };
+        if container.is::<gtk::Fixed>() {
+            return;
+        }
+        let Ok(container) = container.downcast::<gtk::Box>() else {
+            log::error!("main WebView 的父容器不是 GtkBox，无法建立布局容器");
+            return;
+        };
+        let children = container.children();
+        let fixed = gtk::Fixed::new();
+        fixed.set_hexpand(true);
+        fixed.set_vexpand(true);
+        for child in children {
+            container.remove(&child);
+            fixed.put(&child, 0, 0);
+        }
+        container.pack_start(&fixed, true, true, 0);
+        fixed.show();
+        log::debug!("已为 {} 个 WebView 建立 GtkFixed 布局容器", fixed.children().len());
+    }) {
+        log::error!("建立 Linux 布局容器失败: {error}");
+    }
+}
+
 fn resize(webview: &Webview, size: LogicalSize<f64>) -> Result<()> {
     let (pos, size) = match webview.label() {
         "chaoxing" | "chaoxing-mask" => (
@@ -64,8 +131,13 @@ fn resize(webview: &Webview, size: LogicalSize<f64>) -> Result<()> {
         ),
         _ => (LogicalPosition::new(0.0, 0.0), size),
     };
-    webview.set_position(pos)?;
-    webview.set_size(size)?;
+    #[cfg(target_os = "linux")]
+    place_webview(webview, pos, size);
+    #[cfg(not(target_os = "linux"))]
+    {
+        webview.set_position(pos)?;
+        webview.set_size(size)?;
+    }
     Ok(())
 }
 
@@ -154,6 +226,15 @@ pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error:
     window
         .state::<webview::layer::Layers>()
         .register(&window, &["main", "chaoxing", "chaoxing-mask", "mask"]);
+
+    #[cfg(target_os = "linux")]
+    {
+        install_fixed_layout(&window);
+        let size = window.inner_size()?;
+        if let Err(error) = resize_webviews(&window, size) {
+            log::error!("初始化 WebView 布局失败: {error}");
+        }
+    }
     let startup_started = Arc::new(AtomicBool::new(false));
     let startup_window = window.clone();
     mask.listen("mask-ready", move |_| {

@@ -4901,6 +4901,7 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "dotenv",
+ "gtk",
  "log",
  "md5",
  "objc2-app-kit",
@@ -4925,6 +4926,7 @@ dependencies = [
  "toml 1.1.6+spec-1.1.0",
  "ttf-parser",
  "uxs_commands",
+ "webkit2gtk",
  "windows",
  "winreg",
 ]

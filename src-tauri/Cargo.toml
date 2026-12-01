@@ -72,6 +72,10 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_Window
 # The fullscreen message hook uses the unstable runtime plugin API.
 tauri-runtime-wry = "=2.12.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+webkit2gtk = { version = "=2.0.2", features = ["v2_38"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSView", "NSGraphics"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSDictionary", "NSObject", "NSString", "NSUserDefaults"] }
